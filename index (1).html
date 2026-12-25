@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#121212">
+<title>My Music</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<script src="https://accounts.google.com/gsi/client" async></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#121212;color:#eee;padding-bottom:190px}
+header{position:sticky;top:0;background:#121212;padding:14px 16px}
+h1{font-size:20px;margin:0 0 10px}
+input{width:100%;padding:12px;border-radius:8px;border:1px solid #333;background:#1e1e1e;color:#eee;font-size:16px}
+button{background:#2a2a2a;color:#eee;border:0;border-radius:8px;padding:12px 16px;font-size:16px}
+.primary,button.on{background:#1db954;color:#000;font-weight:600}
+main{padding:0 16px}
+li{list-style:none;display:flex;align-items:center;gap:8px;border-bottom:1px solid #222}
+li span{flex:1;min-width:0;padding:14px 4px;overflow-wrap:anywhere}
+li button{flex:none;min-width:44px;padding:8px 12px;background:none;color:#aaa;font-size:20px}
+li small{display:block;color:#888;font-weight:400}
+li.playing{color:#1db954;font-weight:600}
+li.added button{color:#1db954}
+nav,#bar{display:flex;gap:8px;flex-wrap:wrap}
+nav{margin-bottom:10px}
+nav button{flex:1}
+#bar{align-items:center;margin:4px 0 8px}
+#bar h2{width:100%;margin:0;font-size:18px;overflow-wrap:anywhere}
+.empty{color:#888;padding:14px 4px}
+dialog{width:88%;max-width:360px;max-height:70vh;border:0;border-radius:12px;background:#1e1e1e;color:#eee;padding:16px}
+dialog::backdrop{background:#000a}
+dialog button{width:100%;margin-top:8px;text-align:left}
+ul{margin:0;padding:0}
+footer{position:fixed;bottom:0;left:0;right:0;background:#1b1b1b;padding:10px 16px 16px}
+#now{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px}
+#seek{padding:0;accent-color:#1db954}
+.row{display:flex;justify-content:space-between;gap:6px;margin-top:8px}
+.row button{flex:1;padding:12px 4px}
+#setup{display:flex;flex-direction:column;gap:10px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>My Music</h1>
+  <nav hidden>
+    <button id="tabSongs">All songs</button>
+    <button id="tabLists">Playlists</button>
+  </nav>
+  <input id="search" placeholder="Search songs" hidden>
+</header>
+<main>
+  <div id="setup">
+    <p id="msg">Sign in to load the songs from your Drive.</p>
+    <input id="cid" placeholder="Paste your Client ID">
+    <input id="folder" placeholder="Drive folder name">
+    <button class="primary" id="signin">Sign in with Google</button>
+  </div>
+  <div id="bar"></div>
+  <ul id="list"></ul>
+</main>
+<footer hidden>
+  <div id="now">Tap a song</div>
+  <input type="range" id="seek" value="0" min="0" max="100" aria-label="Song position">
+  <div class="row">
+    <button id="shuffle">Shuffle</button>
+    <button id="prev">Prev</button>
+    <button id="play" class="primary">Play</button>
+    <button id="next">Next</button>
+    <button id="repeat">Repeat</button>
+  </div>
+</footer>
+<dialog id="picker"></dialog>
+<audio id="audio"></audio>
+<script>
+const $ = id => document.getElementById(id);
+const audio = $('audio');
+const get = k => { try { return localStorage.getItem(k) } catch { return null } };
+const set = (k, v) => { try { localStorage.setItem(k, v) } catch {} };
+
+let token = get('token'), expires = +get('expires') || 0;
+let songs = [], current = null, shuffle = false, repeat = false, request = 0;
+let queue = [];                           // song ids that Next and Prev move through
+let tab = 'songs', open = null, adding = false;   // open = playlist being viewed
+let playlists = [];                       // [{name, ids}]
+try { playlists = JSON.parse(get('playlists')) || []; } catch {}
+const save = () => set('playlists', JSON.stringify(playlists));
+const byId = id => songs.find(s => s.id === id);
+const cache = new Map();   // song id -> promise of a local audio URL
+
+$('cid').value = get('cid') || '';
+$('folder').value = get('folder') || 'My Music';
+
+function say(text) { $('msg').textContent = text; $('setup').hidden = false; }
+
+function signIn() {
+  const cid = $('cid').value.trim();
+  if (!cid) return say('Paste your Client ID first.');
+  if (!window.google) return say('Google sign-in is still loading. Try again in a moment.');
+  set('cid', cid);
+  set('folder', $('folder').value.trim());
+  google.accounts.oauth2.initTokenClient({
+    client_id: cid,
+    scope: 'https://www.googleapis.com/auth/drive.readonly',
+    callback: r => {
+      if (r.error) return say('Sign-in failed: ' + r.error);
+      token = r.access_token;
+      expires = Date.now() + (r.expires_in - 60) * 1000;
+      set('token', token); set('expires', expires);
+      load();
+    },
+    error_callback: e => say('Sign-in did not finish: ' + e.type)
+  }).requestAccessToken();
+}
+
+async function api(url) {
+  const r = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+  if (r.status === 401) { expires = 0; throw new Error('Your sign-in expired. Please sign in again.'); }
+  if (!r.ok) throw new Error('Google Drive error ' + r.status);
+  return r;
+}
+
+async function listFiles(q) {
+  let files = [], page = '';
+  do {
+    const p = new URLSearchParams({ q, pageSize: 1000, fields: 'nextPageToken,files(id,name)', orderBy: 'name' });
+    if (page) p.set('pageToken', page);
+    const data = await (await api('https://www.googleapis.com/drive/v3/files?' + p)).json();
+    files = files.concat(data.files);
+    page = data.nextPageToken;
+  } while (page);
+  return files;
+}
+
+async function load() {
+  try {
+    say('Loading songs...');
+    const name = (get('folder') || 'My Music').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const folders = await listFiles(`name='${name}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
+    if (!folders.length) return say('Folder not found in Drive. Check the folder name.');
+    songs = await listFiles(`'${folders[0].id}' in parents and mimeType contains 'audio/' and trashed=false`);
+    if (!songs.length) return say('No songs found in that folder.');
+    $('setup').hidden = true;
+    document.querySelector('nav').hidden = false;
+    document.querySelector('footer').hidden = false;
+    draw();
+  } catch (e) { say(e.message); }
+}
+
+const title = s => s.name.replace(/\.[^.]+$/, '');
+
+function button(text, onclick, cls) {
+  const b = document.createElement('button');
+  b.textContent = text;
+  b.onclick = onclick;
+  if (cls) b.className = cls;
+  return b;
+}
+
+function row(text, onTap, action, label, cls) {
+  const li = document.createElement('li'), span = document.createElement('span');
+  span.textContent = text;
+  span.onclick = onTap;
+  li.className = cls || '';
+  li.append(span);
+  if (action) {
+    const b = button(label.icon, action);
+    b.setAttribute('aria-label', label.name);
+    li.append(b);
+  }
+  return li;
+}
+
+// tapping a song makes the list you are looking at the queue
+function songRow(s, ids, action, label) {
+  return row(title(s), () => { queue = ids; playSong(s.id); }, action, label, s.id === current ? 'playing' : '');
+}
+
+function draw() {
+  const list = $('list'), bar = $('bar'), search = $('search');
+  const term = search.value.toLowerCase();
+  const match = s => s.name.toLowerCase().includes(term);
+  const p = tab === 'lists' ? open : null;
+  $('tabSongs').classList.toggle('on', tab === 'songs');
+  $('tabLists').classList.toggle('on', tab === 'lists');
+  search.hidden = tab === 'lists' && !(p && adding);
+  bar.replaceChildren();
+  let rows = [], empty = '';
+
+  if (tab === 'songs') {
+    const shown = songs.filter(match), ids = shown.map(s => s.id);
+    rows = shown.map(s => songRow(s, ids, () => pick(s.id), { icon: '+', name: 'Add to playlist' }));
+    empty = 'No songs match your search.';
+  } else if (!p) {
+    bar.append(button('+ New playlist', () => { const n = create(); if (n) { open = n; adding = true; draw(); } }, 'primary'));
+    rows = playlists.map(pl => {
+      const li = row(pl.name, () => { open = pl; draw(); });
+      const count = document.createElement('small');
+      const n = pl.ids.filter(byId).length;
+      count.textContent = n + (n === 1 ? ' song' : ' songs');
+      li.firstChild.append(count);
+      return li;
+    });
+    empty = 'No playlists yet.';
+  } else {
+    const h = document.createElement('h2');
+    h.textContent = p.name;
+    bar.append(h);
+    if (adding) {
+      bar.append(button('Done', () => { adding = false; search.value = ''; draw(); }, 'primary'));
+      rows = songs.filter(match).map(s => {
+        const has = p.ids.includes(s.id);
+        const flip = () => { has ? p.ids.splice(p.ids.indexOf(s.id), 1) : p.ids.push(s.id); save(); draw(); };
+        return row(title(s), flip, flip, { icon: has ? '✓' : '+', name: has ? 'Remove' : 'Add' }, has ? 'added' : '');
+      });
+      empty = 'No songs match your search.';
+    } else {
+      const mine = p.ids.map(byId).filter(Boolean), ids = mine.map(s => s.id);
+      bar.append(
+        button('Back', () => { open = null; draw(); }),
+        button('Add songs', () => { adding = true; search.value = ''; draw(); }, 'primary'),
+        button('Rename', () => {
+          const n = (prompt('New name', p.name) || '').trim();
+          if (n) { p.name = n; save(); draw(); }
+        }),
+        button('Delete', () => {
+          if (!confirm('Delete playlist "' + p.name + '"? Your songs stay in Drive.')) return;
+          playlists.splice(playlists.indexOf(p), 1); save(); open = null; draw();
+        }));
+      rows = mine.map(s => songRow(s, ids, () => { p.ids.splice(p.ids.indexOf(s.id), 1); save(); draw(); }, { icon: '×', name: 'Remove from playlist' }));
+      empty = 'This playlist is empty. Tap Add songs.';
+    }
+  }
+  if (!rows.length) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = empty;
+    rows = [li];
+  }
+  list.replaceChildren(...rows);
+}
+
+function create() {
+  const name = (prompt('Playlist name') || '').trim();
+  if (!name) return null;
+  const p = { name, ids: [] };
+  playlists.push(p);
+  save();
+  return p;
+}
+
+// the + button in All songs
+function pick(id) {
+  const d = $('picker');
+  const add = p => { if (!p.ids.includes(id)) { p.ids.push(id); save(); } d.close(); draw(); };
+  const heading = document.createElement('div');
+  heading.textContent = 'Add to playlist';
+  d.replaceChildren(heading,
+    ...playlists.map(p => button((p.ids.includes(id) ? '✓ ' : '') + p.name, () => add(p))),
+    button('+ New playlist', () => { const p = create(); if (p) add(p); }, 'primary'),
+    button('Cancel', () => d.close()));
+  d.showModal();
+}
+
+function fetchSong(song) {
+  if (!cache.has(song.id)) {
+    const p = api(`https://www.googleapis.com/drive/v3/files/${song.id}?alt=media`)
+      .then(r => r.blob()).then(b => URL.createObjectURL(b));
+    p.catch(() => cache.delete(song.id));
+    cache.set(song.id, p);
+  }
+  return cache.get(song.id);
+}
+
+let upcoming = null;
+function step(by) {
+  const i = queue.indexOf(current);
+  if (i < 0) return queue[0];
+  return queue[(i + by + queue.length) % queue.length];
+}
+function pickNext() {
+  if (!shuffle || queue.length < 2) return step(1);
+  let id;
+  do { id = queue[Math.floor(Math.random() * queue.length)] } while (id === current);
+  return id;
+}
+
+async function playSong(id) {
+  const song = byId(id);
+  if (!song) return;
+  const mine = ++request;
+  if (Date.now() > expires) return say('Your sign-in expired. Please sign in again.');
+  current = id;
+  draw();
+  $('now').textContent = 'Loading ' + title(song) + '...';
+  try {
+    const url = await fetchSong(song);
+    if (mine !== request) return;
+    audio.src = url;
+    await audio.play();
+    $('now').textContent = title(song);
+    if ('mediaSession' in navigator)
+      navigator.mediaSession.metadata = new MediaMetadata({ title: title(song), artist: 'My Music' });
+    // load the next song early so it starts quickly, and free older ones
+    upcoming = pickNext();
+    const keep = [current, upcoming];
+    for (const [key, p] of cache) if (!keep.includes(key)) { p.then(URL.revokeObjectURL, () => {}); cache.delete(key); }
+    if (byId(upcoming)) fetchSong(byId(upcoming)).catch(() => {});
+  } catch (e) {
+    if (mine !== request) return;
+    $('now').textContent = 'Could not play this song';
+    if (Date.now() > expires) say(e.message);
+  }
+}
+
+// play button pressed before any song was tapped
+function start() {
+  const p = tab === 'lists' ? open : null;
+  queue = (p ? p.ids.filter(byId) : songs.map(s => s.id)).slice();
+  if (queue.length) playSong(shuffle ? queue[Math.floor(Math.random() * queue.length)] : queue[0]);
+}
+const next = () => current ? playSong(upcoming || step(1)) : start();
+const prev = () => current ? playSong(step(-1)) : start();
+const toggle = () => !current ? start() : audio.paused ? audio.play() : audio.pause();
+
+$('tabSongs').onclick = () => { tab = 'songs'; adding = false; $('search').value = ''; draw(); };
+$('tabLists').onclick = () => { tab = 'lists'; open = null; adding = false; $('search').value = ''; draw(); };
+$('signin').onclick = signIn;
+$('search').oninput = draw;
+$('play').onclick = toggle;
+$('next').onclick = next;
+$('prev').onclick = prev;
+$('shuffle').onclick = () => {
+  shuffle = !shuffle;
+  $('shuffle').classList.toggle('on', shuffle);
+  if (current) upcoming = pickNext();
+};
+$('repeat').onclick = () => { repeat = !repeat; $('repeat').classList.toggle('on', repeat); };
+audio.onplay = () => $('play').textContent = 'Pause';
+audio.onpause = () => $('play').textContent = 'Play';
+audio.onended = () => repeat ? audio.play() : next();
+audio.ontimeupdate = () => $('seek').value = audio.duration ? audio.currentTime / audio.duration * 100 : 0;
+$('seek').oninput = () => { if (audio.duration) audio.currentTime = $('seek').value / 100 * audio.duration; };
+
+if ('mediaSession' in navigator) {
+  const ms = navigator.mediaSession;
+  ms.setActionHandler('play', toggle);
+  ms.setActionHandler('pause', toggle);
+  ms.setActionHandler('nexttrack', next);
+  ms.setActionHandler('previoustrack', prev);
+}
+
+if (token && Date.now() < expires) load();
+</script>
+</body>
+</html>
