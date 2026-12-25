@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#121212">
+<title>My Music</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<script src="https://accounts.google.com/gsi/client" async></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#121212;color:#eee;padding-bottom:190px}
+header{position:sticky;top:0;background:#121212;padding:14px 16px}
+h1{font-size:20px;margin:0 0 10px}
+input{width:100%;padding:12px;border-radius:8px;border:1px solid #333;background:#1e1e1e;color:#eee;font-size:16px}
+button{background:#2a2a2a;color:#eee;border:0;border-radius:8px;padding:12px 16px;font-size:16px}
+.primary,button.on{background:#1db954;color:#000;font-weight:600}
+main{padding:0 16px}
+li{list-style:none;padding:14px 4px;border-bottom:1px solid #222;overflow-wrap:anywhere}
+li.playing{color:#1db954;font-weight:600}
+ul{margin:0;padding:0}
+footer{position:fixed;bottom:0;left:0;right:0;background:#1b1b1b;padding:10px 16px 16px}
+#now{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px}
+#seek{padding:0;accent-color:#1db954}
+.row{display:flex;justify-content:space-between;gap:6px;margin-top:8px}
+.row button{flex:1;padding:12px 4px}
+#setup{display:flex;flex-direction:column;gap:10px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>My Music</h1>
+  <input id="search" placeholder="Search songs" hidden>
+</header>
+<main>
+  <div id="setup">
+    <p id="msg">Sign in to load the songs from your Drive.</p>
+    <input id="cid" placeholder="Paste your Client ID">
+    <input id="folder" placeholder="Drive folder name">
+    <button class="primary" id="signin">Sign in with Google</button>
+  </div>
+  <ul id="list"></ul>
+</main>
+<footer hidden>
+  <div id="now">Tap a song</div>
+  <input type="range" id="seek" value="0" min="0" max="100" aria-label="Song position">
+  <div class="row">
+    <button id="shuffle">Shuffle</button>
+    <button id="prev">Prev</button>
+    <button id="play" class="primary">Play</button>
+    <button id="next">Next</button>
+    <button id="repeat">Repeat</button>
+  </div>
+</footer>
+<audio id="audio"></audio>
+<script>
+const $ = id => document.getElementById(id);
+const audio = $('audio');
+const get = k => { try { return localStorage.getItem(k) } catch { return null } };
+const set = (k, v) => { try { localStorage.setItem(k, v) } catch {} };
+
+let token = get('token'), expires = +get('expires') || 0;
+let songs = [], current = -1, shuffle = false, repeat = false, request = 0;
+const cache = new Map();   // song id -> promise of a local audio URL
+
+$('cid').value = get('cid') || '';
+$('folder').value = get('folder') || 'My Music';
+
+function say(text) { $('msg').textContent = text; $('setup').hidden = false; }
+
+function signIn() {
+  const cid = $('cid').value.trim();
+  if (!cid) return say('Paste your Client ID first.');
+  if (!window.google) return say('Google sign-in is still loading. Try again in a moment.');
+  set('cid', cid);
+  set('folder', $('folder').value.trim());
+  google.accounts.oauth2.initTokenClient({
+    client_id: cid,
+    scope: 'https://www.googleapis.com/auth/drive.readonly',
+    callback: r => {
+      if (r.error) return say('Sign-in failed: ' + r.error);
+      token = r.access_token;
+      expires = Date.now() + (r.expires_in - 60) * 1000;
+      set('token', token); set('expires', expires);
+      load();
+    },
+    error_callback: e => say('Sign-in did not finish: ' + e.type)
+  }).requestAccessToken();
+}
+
+async function api(url) {
+  const r = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+  if (r.status === 401) { expires = 0; throw new Error('Your sign-in expired. Please sign in again.'); }
+  if (!r.ok) throw new Error('Google Drive error ' + r.status);
+  return r;
+}
+
+async function listFiles(q) {
+  let files = [], page = '';
+  do {
+    const p = new URLSearchParams({ q, pageSize: 1000, fields: 'nextPageToken,files(id,name)', orderBy: 'name' });
+    if (page) p.set('pageToken', page);
+    const data = await (await api('https://www.googleapis.com/drive/v3/files?' + p)).json();
+    files = files.concat(data.files);
+    page = data.nextPageToken;
+  } while (page);
+  return files;
+}
+
+async function load() {
+  try {
+    say('Loading songs...');
+    const name = (get('folder') || 'My Music').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const folders = await listFiles(`name='${name}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
+    if (!folders.length) return say('Folder not found in Drive. Check the folder name.');
+    songs = await listFiles(`'${folders[0].id}' in parents and mimeType contains 'audio/' and trashed=false`);
+    if (!songs.length) return say('No songs found in that folder.');
+    current = -1;
+    $('setup').hidden = true;
+    $('search').hidden = false;
+    document.querySelector('footer').hidden = false;
+    draw();
+  } catch (e) { say(e.message); }
+}
+
+const title = s => s.name.replace(/\.[^.]+$/, '');
+
+function draw() {
+  const term = $('search').value.toLowerCase();
+  $('list').replaceChildren(...songs.map((s, i) => {
+    if (!s.name.toLowerCase().includes(term)) return null;
+    const li = document.createElement('li');
+    li.textContent = title(s);
+    li.className = i === current ? 'playing' : '';
+    li.onclick = () => playSong(i);
+    return li;
+  }).filter(Boolean));
+}
+
+function fetchSong(song) {
+  if (!cache.has(song.id)) {
+    const p = api(`https://www.googleapis.com/drive/v3/files/${song.id}?alt=media`)
+      .then(r => r.blob()).then(b => URL.createObjectURL(b));
+    p.catch(() => cache.delete(song.id));
+    cache.set(song.id, p);
+  }
+  return cache.get(song.id);
+}
+
+let upcoming = 0;
+function pickNext() {
+  if (!shuffle || songs.length < 2) return (current + 1) % songs.length;
+  let i;
+  do { i = Math.floor(Math.random() * songs.length) } while (i === current);
+  return i;
+}
+
+async function playSong(i) {
+  const mine = ++request;
+  if (Date.now() > expires) return say('Your sign-in expired. Please sign in again.');
+  current = i;
+  draw();
+  $('now').textContent = 'Loading ' + title(songs[i]) + '...';
+  try {
+    const url = await fetchSong(songs[i]);
+    if (mine !== request) return;
+    audio.src = url;
+    await audio.play();
+    $('now').textContent = title(songs[i]);
+    if ('mediaSession' in navigator)
+      navigator.mediaSession.metadata = new MediaMetadata({ title: title(songs[i]), artist: 'My Music' });
+    // load the next song early so it starts quickly, and free older ones
+    upcoming = pickNext();
+    const keep = [songs[current].id, songs[upcoming].id];
+    for (const [id, p] of cache) if (!keep.includes(id)) { p.then(URL.revokeObjectURL, () => {}); cache.delete(id); }
+    fetchSong(songs[upcoming]).catch(() => {});
+  } catch (e) {
+    if (mine !== request) return;
+    $('now').textContent = 'Could not play this song';
+    if (Date.now() > expires) say(e.message);
+  }
+}
+
+const next = () => songs.length && playSong(current < 0 ? 0 : upcoming);
+const prev = () => songs.length && playSong((Math.max(current, 0) - 1 + songs.length) % songs.length);
+const toggle = () => current < 0 ? next() : audio.paused ? audio.play() : audio.pause();
+
+$('signin').onclick = signIn;
+$('search').oninput = draw;
+$('play').onclick = toggle;
+$('next').onclick = next;
+$('prev').onclick = prev;
+$('shuffle').onclick = () => {
+  shuffle = !shuffle;
+  $('shuffle').classList.toggle('on', shuffle);
+  if (current >= 0) upcoming = pickNext();
+};
+$('repeat').onclick = () => { repeat = !repeat; $('repeat').classList.toggle('on', repeat); };
+audio.onplay = () => $('play').textContent = 'Pause';
+audio.onpause = () => $('play').textContent = 'Play';
+audio.onended = () => repeat ? audio.play() : next();
+audio.ontimeupdate = () => $('seek').value = audio.duration ? audio.currentTime / audio.duration * 100 : 0;
+$('seek').oninput = () => { if (audio.duration) audio.currentTime = $('seek').value / 100 * audio.duration; };
+
+if ('mediaSession' in navigator) {
+  const ms = navigator.mediaSession;
+  ms.setActionHandler('play', toggle);
+  ms.setActionHandler('pause', toggle);
+  ms.setActionHandler('nexttrack', next);
+  ms.setActionHandler('previoustrack', prev);
+}
+
+if (token && Date.now() < expires) load();
+</script>
+</body>
+</html>
