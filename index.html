@@ -36,6 +36,7 @@ ul{margin:0;padding:0}
 footer{position:fixed;bottom:0;left:0;right:0;background:#1b1b1b;padding:10px 16px 16px}
 #now{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px}
 #seek{padding:0;accent-color:#1db954}
+.times{display:flex;justify-content:space-between;color:#aaa;font-size:13px;font-variant-numeric:tabular-nums}
 .row{display:flex;justify-content:space-between;gap:6px;margin-top:8px}
 .row button{flex:1;padding:12px 4px}
 #setup{display:flex;flex-direction:column;gap:10px}
@@ -64,6 +65,7 @@ footer{position:fixed;bottom:0;left:0;right:0;background:#1b1b1b;padding:10px 16
 <footer hidden>
   <div id="now">Tap a song</div>
   <input type="range" id="seek" value="0" min="0" max="100" aria-label="Song position">
+  <div class="times"><span id="elapsed">0:00</span><span id="total">0:00</span></div>
   <div class="row">
     <button id="shuffle">Shuffle</button>
     <button id="prev">Prev</button>
@@ -341,7 +343,18 @@ $('repeat').onclick = () => { repeat = !repeat; $('repeat').classList.toggle('on
 audio.onplay = () => $('play').textContent = 'Pause';
 audio.onpause = () => $('play').textContent = 'Play';
 audio.onended = () => repeat ? audio.play() : next();
-audio.ontimeupdate = () => $('seek').value = audio.duration ? audio.currentTime / audio.duration * 100 : 0;
+// seconds as m:ss, or h:mm:ss for long tracks
+const clock = t => {
+  t = Number.isFinite(t) ? Math.floor(t) : 0;
+  const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, sec = String(t % 60).padStart(2, '0');
+  return h ? h + ':' + String(m).padStart(2, '0') + ':' + sec : m + ':' + sec;
+};
+function showTime() {
+  $('seek').value = audio.duration ? audio.currentTime / audio.duration * 100 : 0;
+  $('elapsed').textContent = clock(audio.currentTime);
+  $('total').textContent = clock(audio.duration);
+}
+audio.ontimeupdate = audio.ondurationchange = audio.onemptied = showTime;
 $('seek').oninput = () => { if (audio.duration) audio.currentTime = $('seek').value / 100 * audio.duration; };
 
 if ('mediaSession' in navigator) {
